@@ -7,6 +7,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#000000">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script defer src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Audiowide&family=Barlow+Condensed:wght@600;700&family=Inter:wght@200;800&family=Orbitron:wght@500;800&family=Share+Tech+Mono&display=swap" rel="stylesheet">
 <style>
@@ -114,6 +116,15 @@ svg.arrow.go{animation:pulse .9s infinite}
 .ml{flex:1;display:grid;place-items:center;height:84%;border:1px solid var(--line);border-radius:calc(var(--r)/2);color:var(--fg);text-decoration:none;font-size:min(30cqh,4.2cqw);letter-spacing:.06em;white-space:nowrap}
 .ml:active{background:var(--line)}
 [hidden]{display:none!important}
+#gl{position:absolute;inset:0;opacity:0;transition:opacity .4s;pointer-events:none}
+#gl.on{opacity:1}
+.w-map.gl svg{display:none}
+:root[data-theme=amber] #gl canvas{filter:sepia(1) saturate(2.4) hue-rotate(-15deg)}
+:root[data-theme=green] #gl canvas{filter:sepia(1) saturate(3) hue-rotate(70deg)}
+:root[data-theme=synth] #gl canvas{filter:hue-rotate(230deg) saturate(1.8)}
+:root[data-theme=carbon] #gl canvas{filter:grayscale(1) contrast(1.1)}
+:root[data-theme=mono] #gl canvas{filter:grayscale(1)}
+.maplibregl-ctrl-attrib{font-size:9px!important;opacity:.7}
 .w-cmp .lbl{display:none}
 .w-mus .mc{padding-right:62px}
 .w-ext{padding-right:62px}
@@ -178,7 +189,7 @@ svg.arrow.go{animation:pulse .9s infinite}
 
  <section class="w w-ext" style="grid-area:ext"><div class="row"><span>TRIP</span><b id="xTrip">0</b></div><div class="row"><span>LEFT</span><b id="xLeft">--</b></div></section>
 
- <section class="w w-map" style="grid-area:map">
+ <section class="w w-map" id="wMap" style="grid-area:map"><div id="gl"></div>
   <svg id="map" viewBox="0 0 200 200" preserveAspectRatio="xMidYMid slice">
    <g id="mw"><path id="mGrid"/><path id="mBehind"/><path id="mAhead"/><circle id="mDest" r="5"/></g>
    <path class="car" d="M100 103 L109 130 L100 124 L91 130 Z"/>
@@ -193,6 +204,7 @@ svg.arrow.go{animation:pulse .9s infinite}
 <div id="sheet" role="dialog" aria-label="HUD settings">
  <h3>Layout</h3><div class="chips" id="cLayout"></div>
  <h3>Theme</h3><div class="chips" id="cTheme"></div>
+ <h3>Map</h3><div class="row2"><div class="chips" id="cMap"></div><div class="chips" id="cView"></div></div>
  <h3>Units</h3>
  <div class="row2"><div class="chips" id="cSpd"></div><div class="chips" id="cTmp"></div></div>
  <h3>Display</h3>
@@ -238,7 +250,7 @@ const LAYOUTS={
 const THEMES=[['neon','Neon','#19e3ff'],['amber','Amber CRT','#ffb000'],['green','Tactical','#39ff6a'],['day','Daylight','#0a6cff'],['synth','Synthwave','#ff2bd6'],['carbon','Carbon','#ff2a1f'],['mono','Mono','#ffffff']];
 const WIDGETS=['nav','spd','gau','lim','tmp','cmp','clk','ext','map','rpm','mus'];
 
-let state={layout:'classic',theme:'neon',spd:'mph',tmp:'F',mirror:false,br:1,dest:'Omaha, NE'};
+let state={layout:'classic',theme:'neon',spd:'mph',tmp:'F',mirror:false,br:1,dest:'Omaha, NE',map:'real',view:'tilt'};
 try{Object.assign(state,JSON.parse(localStorage.getItem('hud-live-state')||'{}'))}catch(e){}
 if(!LAYOUTS[state.layout])state.layout='classic';
 if(!THEMES.some(t=>t[0]===state.theme))state.theme='neon';
@@ -311,7 +323,7 @@ async function getRoute(from,to){
  const steps=[];let d=0;
  for(const st of rt.legs.flatMap(l=>l.steps)){steps.push(Object.assign({startD:d,dist:st.distance},stepInfo(st)));d+=st.distance}
  return{pts,cum,steps,dist:rt.distance,dur:rt.duration,idx:0,along:0,off:0,si:0}}
-function setRoute(rt){route=rt;arrived=false;offCount=0;arrowKey=null}
+function setRoute(rt){route=rt;arrived=false;offCount=0;arrowKey=null;glUpdateRoute()}
 function project(lat,lon,full){
  const n=route.pts.length;let lo=0,hi=n-2;
  if(!full&&route.idx>0){lo=Math.max(0,route.idx-30);hi=Math.min(n-2,route.idx+300)}
@@ -354,6 +366,55 @@ async function maybeLimit(){
 /* ---------- map static ---------- */
 const mw=$('mw');
 
+/* ---------- real map (MapLibre GL + CARTO basemap tiles) ---------- */
+let glMap=null,glReady=false,glInit=0,glWarn=false,glZoom=15.6,lastGl=0,glCar=null,glDest=null,glStyleUrl='';
+const styleFor=()=>'https://basemaps.cartocdn.com/gl/'+(state.theme==='day'?'positron':'dark-matter')+'-gl-style/style.json';
+const accentCol=()=>getComputedStyle(root).getPropertyValue('--accent').trim()||'#19e3ff';
+const routeGeo=()=>route?{type:'Feature',geometry:{type:'LineString',coordinates:route.pts.map(p=>[p[1],p[0]])}}:{type:'FeatureCollection',features:[]};
+const glActive=()=>glReady&&state.map==='real';
+function glVis(){$('wMap').classList.toggle('gl',glActive());$('gl').classList.toggle('on',glActive())}
+function glRouteLayers(){
+ if(!glMap)return;
+ if(!glMap.getSource('route'))glMap.addSource('route',{type:'geojson',data:routeGeo()});
+ if(!glMap.getLayer('route-casing'))glMap.addLayer({id:'route-casing',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#000','line-width':12,'line-opacity':.55}});
+ if(!glMap.getLayer('route-line'))glMap.addLayer({id:'route-line',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':accentCol(),'line-width':7}});
+}
+function glUpdateRoute(){
+ if(!glMap)return;
+ try{const s=glMap.getSource('route');if(s)s.setData(routeGeo());
+  if(glDest&&dest)glDest.setLngLat([dest.lon,dest.lat])}catch(e){}}
+function glTheme(){
+ if(!glMap||!glReady)return;
+ try{const u=styleFor();
+  if(u!==glStyleUrl){glStyleUrl=u;glMap.setStyle(u)}
+  else if(glMap.getLayer('route-line'))glMap.setPaintProperty('route-line','line-color',accentCol())}catch(e){}}
+function initGL(lat,lon){
+ glInit=performance.now();glStyleUrl=styleFor();
+ try{
+  glMap=new maplibregl.Map({container:'gl',style:glStyleUrl,center:[lon,lat],zoom:15.6,pitch:58,bearing:0,interactive:false,attributionControl:{compact:true},fadeDuration:0});
+  glMap.on('style.load',()=>{glRouteLayers();glReady=true;glVis();
+   if(glDest&&dest)glDest.setLngLat([dest.lon,dest.lat])});
+  const ce=document.createElement('div');
+  ce.innerHTML='<svg viewBox="0 0 40 40" width="40" height="40"><path d="M20 3 L33 35 L20 28 L7 35 Z" fill="'+accentCol()+'" stroke="#000" stroke-width="2.5" stroke-linejoin="round"/></svg>';
+  glCar=new maplibregl.Marker({element:ce,pitchAlignment:'viewport',rotationAlignment:'viewport'}).setLngLat([lon,lat]).addTo(glMap);
+  const de=document.createElement('div');
+  de.style.cssText='width:18px;height:18px;border-radius:50%;border:4px solid #ff3d6e;background:#fff';
+  glDest=new maplibregl.Marker({element:de}).setLngLat(dest?[dest.lon,dest.lat]:[lon,lat]).addTo(glMap);
+ }catch(e){glMap=null;glWarn=true;toast('Real map unavailable, using the simple map')}
+}
+function glFrame(now,la0,lo0,ox,oy){
+ if(state.map!=='real')return;
+ if(!glMap){if(window.maplibregl&&$('gl').clientWidth>0)initGL(la0,lo0);return}
+ if(!glReady){if(!glWarn&&now-glInit>12000){glWarn=true;toast('Map tiles unavailable, using the simple map')}return}
+ if(now-lastGl<66)return;lastGl=now;
+ const lat=la0+oy/110540,lon=lo0+ox/(111320*Math.cos(la0*rad)),mph=v/MPS_MPH;
+ const zt=mph<20?16.2:mph<40?15.6:mph<60?14.9:14.3,tilt=state.view==='tilt',h=$('gl').clientHeight;
+ glZoom+=(zt-glZoom)*.08;
+ try{glMap.jumpTo({center:[lon,lat],bearing:hd,pitch:tilt?58:0,zoom:glZoom-(tilt?0:.3),padding:{top:Math.round(h*(tilt?.42:.3)),bottom:0,left:0,right:0}});
+  glCar.setLngLat([lon,lat])}catch(e){}
+}
+new ResizeObserver(()=>{if(glMap)try{glMap.resize()}catch(e){}}).observe($('gl'));
+
 /* ---------- build widgets ---------- */
 const rIn=$('rIn'),SEGS=24;
 for(let i=0;i<SEGS;i++){const d=document.createElement('div');d.className='seg'+(i>=SEGS*.75?' hi':'');rIn.appendChild(d)}
@@ -380,7 +441,7 @@ function applyLayout(){
 function applyAll(){
  root.dataset.theme=state.theme;root.dataset.layout=state.layout;
  app.classList.toggle('mirror',state.mirror);root.style.setProperty('--br',state.br);
- applyLayout();buildTicks();refreshSheet();save()}
+ applyLayout();buildTicks();refreshSheet();glTheme();glVis();save()}
 addEventListener('resize',applyLayout);
 
 /* ---------- controls ---------- */
@@ -388,6 +449,8 @@ const mk=(id,items,key)=>{const el=$(id);el.innerHTML='';items.forEach(([v,label
  b.innerHTML=(color?`<i style="background:${color}"></i>`:'')+label;el.appendChild(b)})};
 mk('cLayout',Object.entries(LAYOUTS).map(([k,v])=>[k,v.name]),'layout');
 mk('cTheme',THEMES,'theme');
+mk('cMap',[['real','Real map'],['simple','Simple']],'map');
+mk('cView',[['tilt','3D tilt'],['flat','Flat']],'view');
 mk('cSpd',[['mph','mph'],['kmh','km/h']],'spd');
 mk('cTmp',[['F','°F'],['C','°C']],'tmp');
 mk('cMirror',[['0','Normal'],['1','Mirror (windshield)']],'mirror');
@@ -491,6 +554,7 @@ function frame(now){
  if(fix){
   const ex=Math.min(2,(Date.now()-fix.t)/1000),ox=Math.sin(hd*rad)*v*ex,oy=Math.cos(hd*rad)*v*ex;
   const la0=fix.lat,lo0=fix.lon;
+  glFrame(now,la0,lo0,ox,oy);if(glActive()){requestAnimationFrame(frame);return}
   mw.setAttribute('transform',`translate(100 118) rotate(${-hd})`);
   const rel=(lat,lon)=>{const p=loc(lat,lon,la0,lo0);return[(p[0]-ox)*K,-(p[1]-oy)*K]};
   // grid
